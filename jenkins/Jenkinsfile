@@ -1,0 +1,333 @@
+#!/usr/bin/env groovy
+// =============================================================================
+// Jenkinsfile — Shared Pipeline for Java Microservices
+// Jenkins Groovy Declarative Pipeline with Shared Library
+//
+// Stages:
+//   Checkout → Build (Maven) → SonarQube → GitLeaks → Trivy →
+//   Nexus Upload → Docker Build → ECR Push → Deploy (CodeDeploy/ECS)
+//
+// Author : Abhishek Hampiholi
+// Usage  : Use as Jenkinsfile in each microservice repo
+// =============================================================================
+
+// ── Shared library import (defined in Jenkins > Manage Jenkins > Global Libraries)
+@Library('devops-shared-lib@main') _
+
+// ── Pipeline parameters (set per repo via Jenkins UI or seed job)
+properties([
+    parameters([
+        choice(name: 'ENV',         choices: ['dev', 'staging', 'uat', 'prod'], description: 'Target environment'),
+        booleanParam(name: 'SKIP_SONAR', defaultValue: false,  description: 'Skip SonarQube scan'),
+        booleanParam(name: 'SKIP_TRIVY', defaultValue: false,  description: 'Skip Trivy scan'),
+        string(name: 'IMAGE_TAG',   defaultValue: '',          description: 'Override image tag (leave blank for auto)'),
+    ])
+])
+
+// ── Environment variables
+def IMAGE_TAG  = params.IMAGE_TAG ?: "${env.BRANCH_NAME}-${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7)}"
+def ECR_REPO   = "${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.SERVICE_NAME}"
+def IMAGE_URI  = "${ECR_REPO}:${IMAGE_TAG}"
+
+pipeline {
+    agent {
+        label 'docker-agent'     // Jenkins agent with Docker + AWS CLI
+    }
+
+    options {
+        timeout(time: 45, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '5'))
+        disableConcurrentBuilds()
+        timestamps()
+        ansiColor('xterm')
+    }
+
+    environment {
+        AWS_REGION      = 'ap-south-1'
+        SONAR_HOST      = credentials('sonar-host-url')
+        SONAR_TOKEN     = credentials('sonar-token')
+        NEXUS_CREDS     = credentials('nexus-credentials')
+        SLACK_CHANNEL   = '#deployments'
+        MAVEN_OPTS      = '-Xmx512m -XX:MaxPermSize=128m'
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout ─────────────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                script {
+                    notifySlack('STARTED', env.JOB_NAME, env.BUILD_NUMBER, params.ENV)
+                }
+                checkout scm
+                script {
+                    env.GIT_COMMIT_MSG = sh(returnStdout: true, script: 'git log -1 --pretty=%B').trim()
+                    env.GIT_AUTHOR    = sh(returnStdout: true, script: 'git log -1 --pretty=%an').trim()
+                    echo "Commit: ${env.GIT_COMMIT} by ${env.GIT_AUTHOR}"
+                    echo "Message: ${env.GIT_COMMIT_MSG}"
+                }
+            }
+        }
+
+        // ── Stage 2: Maven Build ──────────────────────────────────────────
+        stage('Build') {
+            steps {
+                script {
+                    withMaven(maven: 'maven-3.9', jdk: 'java-17') {
+                        sh """
+                            mvn clean package \
+                                -DskipTests=false \
+                                -Dmaven.test.failure.ignore=false \
+                                -Dnexus.url=${env.NEXUS_URL} \
+                                -B --no-transfer-progress
+                        """
+                    }
+                }
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: '**/target/surefire-reports/*.xml'
+                    jacoco(
+                        execPattern: '**/target/jacoco.exec',
+                        classPattern: '**/target/classes',
+                        sourcePattern: '**/src/main/java',
+                        minimumInstructionCoverage: '80'
+                    )
+                }
+            }
+        }
+
+        // ── Stage 3: SonarQube ────────────────────────────────────────────
+        stage('SonarQube Analysis') {
+            when {
+                expression { !params.SKIP_SONAR }
+            }
+            steps {
+                withSonarQubeEnv('sonarqube-server') {
+                    withMaven(maven: 'maven-3.9') {
+                        sh """
+                            mvn sonar:sonar \
+                                -Dsonar.projectKey=${env.SERVICE_NAME} \
+                                -Dsonar.projectName=${env.SERVICE_NAME} \
+                                -Dsonar.host.url=${SONAR_HOST} \
+                                -Dsonar.login=${SONAR_TOKEN} \
+                                -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+                                -B --no-transfer-progress
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            when {
+                expression { !params.SKIP_SONAR }
+            }
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        // ── Stage 4: Secret Scanning (GitLeaks) ───────────────────────────
+        stage('Secret Scan') {
+            steps {
+                script {
+                    sh '''
+                        docker run --rm \
+                            -v "${WORKSPACE}:/repo" \
+                            zricethezav/gitleaks:latest \
+                            detect \
+                            --source="/repo" \
+                            --report-format=json \
+                            --report-path=/repo/gitleaks-report.json \
+                            --exit-code=1 \
+                            --verbose
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'gitleaks-report.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 5: Docker Build ─────────────────────────────────────────
+        stage('Docker Build') {
+            steps {
+                script {
+                    sh """
+                        docker build \
+                            --build-arg JAR_FILE=target/*.jar \
+                            --build-arg BUILD_DATE=\$(date -u +"%Y-%m-%dT%H:%M:%SZ") \
+                            --build-arg GIT_COMMIT=${env.GIT_COMMIT} \
+                            --build-arg SERVICE=${env.SERVICE_NAME} \
+                            --label git-commit=${env.GIT_COMMIT} \
+                            --label build-number=${env.BUILD_NUMBER} \
+                            --label environment=${params.ENV} \
+                            -t ${IMAGE_URI} \
+                            -t ${ECR_REPO}:latest \
+                            --no-cache \
+                            .
+                    """
+                    echo "Built image: ${IMAGE_URI}"
+                }
+            }
+        }
+
+        // ── Stage 6: Trivy Container Scan ─────────────────────────────────
+        stage('Trivy Security Scan') {
+            when {
+                expression { !params.SKIP_TRIVY }
+            }
+            steps {
+                script {
+                    def exitCode = sh(
+                        returnStatus: true,
+                        script: """
+                            docker run --rm \
+                                -v /var/run/docker.sock:/var/run/docker.sock \
+                                -v \$HOME/.cache:/root/.cache \
+                                aquasec/trivy:latest image \
+                                --exit-code 1 \
+                                --severity HIGH,CRITICAL \
+                                --ignore-unfixed \
+                                --format json \
+                                --output trivy-report.json \
+                                ${IMAGE_URI}
+                        """
+                    )
+
+                    if (exitCode != 0) {
+                        currentBuild.result = 'FAILURE'
+                        error("Trivy found HIGH/CRITICAL vulnerabilities — aborting deployment")
+                    }
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-report.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        // ── Stage 7: Nexus Artifact Publish ───────────────────────────────
+        stage('Nexus Publish') {
+            when {
+                anyOf {
+                    branch 'develop'
+                    branch 'staging'
+                    branch 'main'
+                }
+            }
+            steps {
+                withMaven(maven: 'maven-3.9') {
+                    sh """
+                        mvn deploy \
+                            -DskipTests=true \
+                            -DaltDeploymentRepository=nexus::default::${env.NEXUS_URL}/repository/maven-releases/ \
+                            -B --no-transfer-progress
+                    """
+                }
+            }
+        }
+
+        // ── Stage 8: ECR Push ─────────────────────────────────────────────
+        stage('ECR Push') {
+            steps {
+                script {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-ecr-credentials') {
+                        sh """
+                            aws ecr get-login-password --region ${env.AWS_REGION} \
+                                | docker login --username AWS --password-stdin ${env.AWS_ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com
+
+                            docker push ${IMAGE_URI}
+                            docker push ${ECR_REPO}:latest
+
+                            echo "✅ Pushed: ${IMAGE_URI}"
+                        """
+                    }
+                }
+            }
+        }
+
+        // ── Stage 9: Deploy ───────────────────────────────────────────────
+        stage('Deploy') {
+            steps {
+                script {
+                    def deployScript = "bash scripts/deploy.sh --env ${params.ENV} --service ${env.SERVICE_NAME} --image ${IMAGE_URI}"
+
+                    if (params.ENV == 'prod') {
+                        // Production: manual approval gate
+                        input(
+                            message: "Deploy ${env.SERVICE_NAME} to PRODUCTION?",
+                            submitter: 'devops-lead,tech-lead',
+                            parameters: [booleanParam(defaultValue: false, name: 'CONFIRM', description: 'Tick to confirm production deployment')]
+                        )
+                    }
+
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-deploy-credentials') {
+                        sh deployScript
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Post ─────────────────────────────────────────────────────────────────
+    post {
+        success {
+            script {
+                notifySlack('SUCCESS', env.JOB_NAME, env.BUILD_NUMBER, params.ENV)
+                // Clean Docker images from agent to save disk
+                sh "docker rmi ${IMAGE_URI} ${ECR_REPO}:latest || true"
+                sh "docker system prune -f --filter 'until=1h'"
+            }
+        }
+        failure {
+            script {
+                notifySlack('FAILURE', env.JOB_NAME, env.BUILD_NUMBER, params.ENV)
+            }
+        }
+        always {
+            cleanWs(
+                cleanWhenSuccess: true,
+                cleanWhenFailure: false,   // Keep workspace on failure for debugging
+                deleteDirs: true
+            )
+        }
+    }
+}
+
+// =============================================================================
+// vars/notifySlack.groovy  (shared library function)
+// Place in: jenkins/shared-library/vars/notifySlack.groovy
+// =============================================================================
+/*
+def call(String buildStatus, String jobName, String buildNumber, String env) {
+    def colorMap = [
+        'STARTED' : '#FFFF00',
+        'SUCCESS' : '#00FF00',
+        'FAILURE' : '#FF0000',
+        'UNSTABLE': '#FFA500',
+    ]
+    def emoji = [
+        'STARTED' : '🚀',
+        'SUCCESS' : '✅',
+        'FAILURE' : '🚨',
+        'UNSTABLE': '⚠️',
+    ]
+
+    def color   = colorMap[buildStatus] ?: '#AAAAAA'
+    def icon    = emoji[buildStatus]    ?: 'ℹ️'
+    def message = "${icon} *${buildStatus}* — ${jobName} #${buildNumber} [${env}]"
+
+    slackSend(
+        color:   color,
+        message: message,
+        channel: '#deployments'
+    )
+}
+*/

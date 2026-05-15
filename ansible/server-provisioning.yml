@@ -1,0 +1,346 @@
+---
+# =============================================================================
+# server-provisioning.yml
+# Ansible Playbook — Server Provisioning for Java Microservices on EC2
+#
+# Purpose:
+#   Provisions EC2 instances (Dev/Staging) for Java microservices deployment.
+#   Handles Java runtime, Nginx reverse proxy, OS hardening, log rotation,
+#   and monitoring agent setup. Idempotent — safe to re-run.
+#
+# Author : Abhishek Hampiholi
+# Usage  : ansible-playbook server-provisioning.yml -i inventory/dev.ini -e env=dev
+# =============================================================================
+
+- name: "Server Provisioning — Java Microservices"
+  hosts: "{{ target_hosts | default('app_servers') }}"
+  become: true
+  gather_facts: true
+  vars_files:
+    - vars/common.yml
+    - "vars/{{ env }}.yml"
+
+  pre_tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - env is defined
+          - java_version is defined
+          - app_user is defined
+        fail_msg: "Required variables missing. Pass -e env=<dev|staging|prod>"
+
+    - name: Print provisioning context
+      ansible.builtin.debug:
+        msg: |
+          ═══════════════════════════════════════
+          Environment : {{ env }}
+          Host        : {{ inventory_hostname }}
+          Java version: {{ java_version }}
+          App user    : {{ app_user }}
+          ═══════════════════════════════════════
+
+  roles:
+    - role: base
+      tags: [base, always]
+    - role: java
+      tags: [java]
+    - role: nginx
+      tags: [nginx]
+    - role: app_user
+      tags: [app_user]
+    - role: monitoring_agent
+      tags: [monitoring]
+    - role: security_hardening
+      tags: [security]
+    - role: log_rotation
+      tags: [logs]
+
+---
+# roles/base/tasks/main.yml
+- name: Update apt cache and upgrade packages
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: safe
+    cache_valid_time: 3600
+  when: ansible_os_family == "Debian"
+
+- name: Update yum cache (RHEL/Amazon Linux)
+  ansible.builtin.yum:
+    update_cache: true
+  when: ansible_os_family == "RedHat"
+
+- name: Install essential packages
+  ansible.builtin.package:
+    name:
+      - curl
+      - wget
+      - unzip
+      - git
+      - htop
+      - net-tools
+      - telnet
+      - vim
+      - jq
+      - awscli
+      - python3-pip
+      - chrony         # NTP time sync
+    state: present
+
+- name: Enable and start chrony (NTP)
+  ansible.builtin.service:
+    name: chronyd
+    state: started
+    enabled: true
+
+- name: Set system timezone
+  community.general.timezone:
+    name: "{{ system_timezone | default('Asia/Kolkata') }}"
+
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+---
+# roles/java/tasks/main.yml
+- name: Install Java {{ java_version }} (Amazon Corretto)
+  ansible.builtin.package:
+    name: "java-{{ java_version }}-amazon-corretto-devel"
+    state: present
+
+- name: Set JAVA_HOME in /etc/environment
+  ansible.builtin.lineinfile:
+    path: /etc/environment
+    regexp: "^JAVA_HOME="
+    line: "JAVA_HOME=/usr/lib/jvm/java-{{ java_version }}"
+    state: present
+
+- name: Verify Java installation
+  ansible.builtin.command: java -version
+  register: java_check
+  changed_when: false
+
+- name: Print Java version
+  ansible.builtin.debug:
+    msg: "Java installed: {{ java_check.stderr }}"
+
+---
+# roles/nginx/tasks/main.yml
+- name: Install Nginx
+  ansible.builtin.package:
+    name: nginx
+    state: present
+
+- name: Deploy Nginx configuration
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "nginx -t -c %s"
+  notify: Reload nginx
+
+- name: Deploy virtual host config for each service
+  ansible.builtin.template:
+    src: vhost.conf.j2
+    dest: "/etc/nginx/conf.d/{{ item.name }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "nginx -t -c /etc/nginx/nginx.conf"
+  loop: "{{ app_services }}"
+  notify: Reload nginx
+
+- name: Create SSL certificate directory
+  ansible.builtin.file:
+    path: /etc/nginx/ssl
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Enable and start Nginx
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+---
+# roles/app_user/tasks/main.yml
+- name: Create application user group
+  ansible.builtin.group:
+    name: "{{ app_group }}"
+    state: present
+
+- name: Create application user
+  ansible.builtin.user:
+    name: "{{ app_user }}"
+    group: "{{ app_group }}"
+    shell: /bin/bash
+    create_home: true
+    system: false
+    comment: "Application service account"
+    state: present
+
+- name: Create application directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ app_user }}"
+    group: "{{ app_group }}"
+    mode: "0755"
+  loop:
+    - "/opt/{{ app_name }}"
+    - "/opt/{{ app_name }}/bin"
+    - "/opt/{{ app_name }}/config"
+    - "/var/log/{{ app_name }}"
+    - "/var/run/{{ app_name }}"
+
+- name: Deploy SSH authorized keys for deploy user
+  ansible.posix.authorized_key:
+    user: "{{ app_user }}"
+    state: present
+    key: "{{ deploy_public_key }}"
+  when: deploy_public_key is defined
+
+---
+# roles/security_hardening/tasks/main.yml
+- name: Disable root SSH login
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^PermitRootLogin"
+    line: "PermitRootLogin no"
+    state: present
+  notify: Restart sshd
+
+- name: Disable password authentication (keys only)
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^PasswordAuthentication"
+    line: "PasswordAuthentication no"
+    state: present
+  notify: Restart sshd
+
+- name: Set SSH MaxAuthTries
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^MaxAuthTries"
+    line: "MaxAuthTries 3"
+    state: present
+  notify: Restart sshd
+
+- name: Configure UFW — allow SSH
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+  when: ansible_os_family == "Debian"
+
+- name: Configure UFW — allow HTTP/HTTPS
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: ["80", "443"]
+  when: ansible_os_family == "Debian"
+
+- name: Enable UFW firewall
+  community.general.ufw:
+    state: enabled
+    policy: deny
+  when: ansible_os_family == "Debian"
+
+- name: Set secure file permissions on sensitive directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/etc/ssh",           mode: "0700" }
+    - { path: "/etc/cron.d",        mode: "0700" }
+    - { path: "/var/log",           mode: "0755" }
+
+- name: Install and configure fail2ban
+  ansible.builtin.package:
+    name: fail2ban
+    state: present
+
+- name: Deploy fail2ban SSH jail config
+  ansible.builtin.copy:
+    content: |
+      [sshd]
+      enabled  = true
+      port     = ssh
+      maxretry = 5
+      bantime  = 3600
+      findtime = 600
+    dest: /etc/fail2ban/jail.d/sshd.conf
+    mode: "0644"
+  notify: Restart fail2ban
+
+---
+# roles/log_rotation/tasks/main.yml
+- name: Deploy logrotate config for application logs
+  ansible.builtin.template:
+    src: logrotate-app.j2
+    dest: "/etc/logrotate.d/{{ app_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Deploy logrotate config for Nginx logs
+  ansible.builtin.copy:
+    content: |
+      /var/log/nginx/*.log {
+          daily
+          missingok
+          rotate 14
+          compress
+          delaycompress
+          notifempty
+          create 0640 www-data adm
+          sharedscripts
+          postrotate
+              nginx -s reopen 2>/dev/null || true
+          endscript
+      }
+    dest: /etc/logrotate.d/nginx
+    mode: "0644"
+
+---
+# vars/common.yml
+app_name:        "payment-service"
+app_user:        "appuser"
+app_group:       "appgroup"
+java_version:    "17"
+system_timezone: "Asia/Kolkata"
+app_services:
+  - name: user-service
+    port: 8081
+  - name: transaction-service
+    port: 8082
+  - name: config-service
+    port: 8888
+
+---
+# vars/dev.yml
+env:              "dev"
+nginx_worker_processes: 1
+log_level:        "DEBUG"
+java_heap_size:   "512m"
+
+---
+# vars/staging.yml
+env:              "staging"
+nginx_worker_processes: 2
+log_level:        "INFO"
+java_heap_size:   "1g"
+
+---
+# inventory/dev.ini
+[app_servers]
+dev-server-01 ansible_host=10.0.1.10 ansible_user=ec2-user
+dev-server-02 ansible_host=10.0.1.11 ansible_user=ec2-user
+
+[app_servers:vars]
+ansible_ssh_private_key_file=~/.ssh/dev-key.pem
+ansible_python_interpreter=/usr/bin/python3
